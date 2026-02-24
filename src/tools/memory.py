@@ -2,64 +2,44 @@ import os
 import uuid
 from datetime import datetime
 
-import requests
 import chromadb
-from chromadb import EmbeddingFunction, Documents, Embeddings
+from sentence_transformers import SentenceTransformer
 
+# all-MiniLM-L6-v2: 22MB, 384-dim, fast CPU inference — good small local embedding model
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-class MiniMaxEmbeddingFunction(EmbeddingFunction):
-    """Custom ChromaDB embedding function backed by MiniMax embo-01.
-
-    Uses type='db' when storing documents and type='query' when retrieving —
-    MiniMax optimizes the vectors differently for each role.
-    """
-
-    MODEL = "embo-01"
-    ENDPOINT = "https://api.minimax.chat/v1/embeddings"
-
-    def __init__(self):
-        self.api_key = os.environ["MINIMAX_API_KEY"]
-        self.group_id = os.environ["MINIMAX_GROUP_ID"]
-
-    def _embed(self, texts: list[str], embed_type: str) -> list[list[float]]:
-        response = requests.post(
-            f"{self.ENDPOINT}?GroupId={self.group_id}",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            json={"model": self.MODEL, "texts": texts, "type": embed_type},
-            timeout=30,
-        )
-        response.raise_for_status()
-        return [item["embedding"] for item in response.json()["vectors"]]
-
-    def __call__(self, input: Documents) -> Embeddings:
-        """Called by ChromaDB when indexing documents — use 'db' embedding type."""
-        return self._embed(list(input), "db")
-
-    def embed_query(self, query: str) -> list[float]:
-        """Embed a search query with 'query' type for better retrieval accuracy."""
-        return self._embed([query], "query")[0]
-
-
-# Lazy-initialized singletons
 _collection = None
-_embedding_fn: MiniMaxEmbeddingFunction | None = None
+_embedder: SentenceTransformer | None = None
 
 
-def _get_collection():
-    global _collection, _embedding_fn
-    if _collection is None:
-        _embedding_fn = MiniMaxEmbeddingFunction()
-        client = chromadb.HttpClient(host="localhost", port=8000)
-        _collection = client.get_or_create_collection(
-            name="agent_memory",
-            embedding_function=_embedding_fn,
-            metadata={"hnsw:space": "cosine"},
-        )
-        print(f"[memory] Connected to ChromaDB. Collection has {_collection.count()} memories.")
-    return _collection, _embedding_fn
+def init_memory() -> None:
+    """Eagerly initialize the embedding model and ChromaDB connection.
+
+    Call this once at startup after load_dotenv() so the model is warm
+    before the first user message arrives.
+    """
+    global _collection, _embedder
+
+    print(f"[memory] Loading embedding model: {EMBEDDING_MODEL}")
+    _embedder = SentenceTransformer(EMBEDDING_MODEL)
+    print(f"[memory] Embedding model ready.")
+
+    client = chromadb.CloudClient(
+        api_key=os.environ["CHROMA_DB_API_KEY"],
+        tenant=os.environ["CHROMA_TENANT"],
+        database=os.environ["CHROMA_DATABASE"],
+    )
+    # Do not pass embedding_function — we compute and pass embeddings manually
+    # to avoid conflicts with whatever function config ChromaDB has persisted.
+    _collection = client.get_or_create_collection(
+        name="agent_memory",
+        metadata={"hnsw:space": "cosine"},
+    )
+    print(f"[memory] Connected to ChromaDB Cloud. Collection has {_collection.count()} memories.")
+
+
+def _embed(texts: list[str]) -> list[list[float]]:
+    return _embedder.encode(texts, normalize_embeddings=True).tolist()
 
 
 def store_memory(text: str, memory_type: str = "fact", source: str = "conversation") -> None:
@@ -70,10 +50,13 @@ def store_memory(text: str, memory_type: str = "fact", source: str = "conversati
         memory_type: One of 'fact', 'preference', 'tool_result', 'task_outcome'.
         source: Which tool or process produced this memory.
     """
+    if _collection is None:
+        print("[memory] Skipping store — not initialized.")
+        return
     try:
-        col, _ = _get_collection()
-        col.add(
+        _collection.add(
             documents=[text],
+            embeddings=_embed([text]),
             ids=[str(uuid.uuid4())],
             metadatas=[{
                 "timestamp": datetime.utcnow().isoformat(),
@@ -90,30 +73,28 @@ def retrieve_memories(query: str, n_results: int = 3, memory_type: str | None = 
     """Retrieve the most semantically relevant memories for a query.
 
     Args:
-        query: The search query (embedded with 'query' type for better accuracy).
+        query: Natural language query — embedded locally, no API call.
         n_results: Number of memories to return.
-        memory_type: Optional filter to restrict to a specific memory type.
+        memory_type: Optional filter ('fact', 'preference', 'tool_result', 'task_outcome').
 
     Returns:
         List of memory strings, most relevant first. Empty list if none found.
     """
+    if _collection is None:
+        return []
     try:
-        col, emb_fn = _get_collection()
-        count = col.count()
+        count = _collection.count()
         if count == 0:
             return []
 
-        # Use query-type embedding — MiniMax optimizes these differently from db vectors
-        query_embedding = emb_fn.embed_query(query)
-
         kwargs: dict = {
-            "query_embeddings": [query_embedding],
+            "query_embeddings": _embed([query]),
             "n_results": min(n_results, count),
         }
         if memory_type:
             kwargs["where"] = {"type": memory_type}
 
-        results = col.query(**kwargs)
+        results = _collection.query(**kwargs)
         docs = results["documents"][0]
         print(f"[memory] Retrieved {len(docs)} memories for: {query[:60]}")
         return docs

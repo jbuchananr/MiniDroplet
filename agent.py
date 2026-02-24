@@ -13,11 +13,12 @@ from src.tools.weather import get_weather
 from src.tools.deep_search import search
 from src.tools.repos import list_repos
 from src.tools.claude_runner import queue_task, get_task_list, cancel_task
-from src.tools.memory import store_memory, retrieve_memories
+from src.tools.memory import store_memory, retrieve_memories, init_memory
 
 load_dotenv()
 
 tokenizer = get_tokenizer()
+init_memory()
 
 # --- Configuration ---
 MAX_CONTEXT_TOKENS = 32_768
@@ -113,6 +114,8 @@ You are a helpful personal assistant. You are friendly, concise, and knowledgeab
 You help with day-to-day tasks, answer questions, and provide thoughtful advice.
 Keep responses practical and to the point.
 
+When the user's message begins with [Relevant context from past conversations:...], those are real facts remembered from prior conversations. Use them to answer the user's question directly — do not say you cannot remember or access personal information.
+
 Rules
 - Never use emojis
 - If a previous message says a tool was used and the result is "now outdated", you MUST call the tool again to get fresh data. Never reuse old tool results from conversation history.
@@ -124,12 +127,11 @@ You are a summarization assistant. Condense the following conversation into a br
 Preserve key facts, decisions, user preferences, and any information the user might reference later.
 Be concise but retain important details. Write the summary as a series of bullet points."""
 
-EXTRACT_FACTS_PROMPT = """\
-Extract memorable facts from this conversation exchange as bullet points.
-Only extract: user preferences, facts the user stated about themselves, important decisions, or project-specific context worth remembering long-term.
-Each fact must be self-contained and specific (e.g. "User prefers dark mode" not "user has preferences").
-Output each fact on its own line starting with "- ".
-If there is nothing worth remembering, output exactly: NONE"""
+# Markers that suggest a user message contains personal facts worth storing
+_MEMORY_MARKERS = (
+    "my ", "i'm ", "i am ", "i have ", "i've ", "i work", "i live",
+    "we ", "our ", "remember ", "don't forget", "fyi ",
+)
 
 # Per-chat conversation memory: {chat_id: [{"role": ..., "content": ...}, ...]}
 conversation_memory = {}
@@ -231,31 +233,58 @@ def clean_special_tokens(text: str) -> str:
     return SPECIAL_TOKEN_CLEANUP.sub("", text).strip()
 
 
-def _extract_and_store_facts(user_message: str, assistant_response: str, tools_used: list[dict]) -> None:
-    """Use the model to extract memorable facts from an exchange and persist them in ChromaDB.
+_REFUSAL_PHRASES = (
+    "i don't have access",
+    "i can't access",
+    "i cannot access",
+    "i don't have information about your",
+    "i don't know your",
+    "i have no access",
+    "i cannot retrieve",
+    "i don't have personal",
+    "i'm not able to access",
+    "i'm unable to access",
+    "for privacy reasons",
+    "i can't retrieve",
+)
 
-    Runs synchronously — call via run_in_executor to avoid blocking the event loop.
-    """
-    tool_context = ""
-    if tools_used:
-        tool_names = ", ".join(t["name"] for t in tools_used)
-        tool_context = f"\nTools used in this response: {tool_names}"
 
-    exchange = f"User: {user_message}\nAssistant: {assistant_response}{tool_context}"
+def _is_refusal(response: str) -> bool:
+    """Return True if the model's response looks like a personal-info refusal."""
+    lower = response.lower()
+    return any(phrase in lower for phrase in _REFUSAL_PHRASES)
+
+
+def _answer_from_memory(question: str, memories: list[str]) -> str:
+    """Generate a focused answer using only retrieved memories as context."""
+    memory_block = "\n".join(f"- {m}" for m in memories)
     messages = [
-        {"role": "system", "content": EXTRACT_FACTS_PROMPT},
-        {"role": "user", "content": exchange},
+        {
+            "role": "system",
+            "content": (
+                "You are a helpful assistant with access to stored facts about the user. "
+                "Answer the question using ONLY the provided facts. "
+                "Be direct and concise. "
+                "If the facts don't contain the answer, say: I don't have that stored."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Stored facts:\n{memory_block}\n\nQuestion: {question}",
+        },
     ]
-    result = generate_text(messages, max_tokens=128).strip()
-    print(f"[memory] Fact extraction: {repr(result[:200])}")
+    return generate_text(messages, max_tokens=256)
 
-    if not result or result.upper().startswith("NONE"):
-        return
 
-    for line in result.splitlines():
-        fact = line.strip().lstrip("-").strip()
-        if len(fact) > 10:
-            store_memory(fact, memory_type="fact", source="conversation")
+def _maybe_store_user_message(user_message: str) -> None:
+    """Store the user's message verbatim if it contains personal information markers.
+
+    Avoids LLM extraction entirely — the embedding search handles relevance,
+    and the main LLM reasons from the raw stored text when it's retrieved.
+    """
+    if any(marker in user_message.lower() for marker in _MEMORY_MARKERS):
+        store_memory(f"User said: {user_message[:400]}", memory_type="fact", source="conversation")
+        print(f"[memory] Stored user message as fact.")
 
 
 def count_tokens(text: str) -> int:
@@ -263,19 +292,15 @@ def count_tokens(text: str) -> int:
     return model_count_tokens(text)
 
 
-def build_messages(chat_id: int, new_user_message: str, memories: list[str] | None = None) -> list[dict]:
-    """Build the full message list with system prompt, memory, and new message."""
+def build_messages(chat_id: int, new_user_message: str) -> list[dict]:
+    """Build the full message list with system prompt, conversation history, and new message."""
     summary = conversation_summaries.get(chat_id, "")
     history = conversation_memory.get(chat_id, [])
 
-    # Build system prompt with memory context and current time
     now = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
     system_content = BASE_SYSTEM_PROMPT + f"\n\nCurrent date and time: {now}"
     if summary:
         system_content += f"\n\n## Summary of earlier conversation:\n{summary}"
-    if memories:
-        memory_block = "\n".join(f"- {m}" for m in memories)
-        system_content += f"\n\n## Relevant memories from past interactions:\n{memory_block}"
 
     messages = [{"role": "system", "content": system_content}]
     messages.extend(history)
@@ -385,11 +410,8 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         memory_tokens = get_memory_token_count(chat_id)
         print(f"[Chat {chat_id}] Memory tokens after summarization: {memory_tokens:,}")
 
-    # Retrieve relevant long-term memories from ChromaDB
-    memories = retrieve_memories(user_text, n_results=3)
-
-    # Build messages and generate response
-    messages = build_messages(chat_id, user_text, memories=memories)
+    # Build messages and generate first-pass response (no memory injected)
+    messages = build_messages(chat_id, user_text)
 
     total_prompt_tokens = count_tokens(tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
@@ -438,6 +460,19 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # Append this assistant response for the next round
             tool_messages.append({"role": "assistant", "content": response})
 
+    # Memory fallback: if the model refused, check ChromaDB for a stored answer
+    if not tools_used and _is_refusal(response):
+        print(f"[Chat {chat_id}] Refusal detected — checking memory...")
+        memories = retrieve_memories(user_text, n_results=3)
+        if memories:
+            print(f"[Chat {chat_id}] Found {len(memories)} memories, generating memory-based answer:")
+            for i, m in enumerate(memories, 1):
+                print(f"[Chat {chat_id}]   [{i}] {m}")
+            response = _answer_from_memory(user_text, memories)
+            print(f"[Chat {chat_id}] Memory answer: {repr(response[:200])}")
+        else:
+            print(f"[Chat {chat_id}] No memories found, keeping original response.")
+
     # Clean any leftover special token artifacts before sending to user
     response = clean_special_tokens(response)
 
@@ -463,9 +498,9 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(response)
 
-    # Extract and store memorable facts in the background (non-blocking)
+    # Store user message in memory if it contains personal information (non-blocking)
     loop = asyncio.get_event_loop()
-    loop.run_in_executor(None, _extract_and_store_facts, user_text, response, tools_used)
+    loop.run_in_executor(None, _maybe_store_user_message, user_text)
 
 
 request = HTTPXRequest(connect_timeout=20.0, read_timeout=120.0, write_timeout=120.0)

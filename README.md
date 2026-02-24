@@ -13,6 +13,7 @@ MiniDroplet is an assistant that runs LFM2.5 as an orchestrator to eventaully ge
 ## Future Features
 * Calendar sync
 * todo list sync
+* email sync 
 * budget sync
 * browser hook up
 * Auto process github issues 
