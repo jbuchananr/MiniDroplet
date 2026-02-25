@@ -292,7 +292,7 @@ def count_tokens(text: str) -> int:
     return model_count_tokens(text)
 
 
-def build_messages(chat_id: int, new_user_message: str) -> list[dict]:
+def build_messages(chat_id: int, new_user_message: str, memories: list[str] | None = None) -> list[dict]:
     """Build the full message list with system prompt, conversation history, and new message."""
     summary = conversation_summaries.get(chat_id, "")
     history = conversation_memory.get(chat_id, [])
@@ -301,6 +301,9 @@ def build_messages(chat_id: int, new_user_message: str) -> list[dict]:
     system_content = BASE_SYSTEM_PROMPT + f"\n\nCurrent date and time: {now}"
     if summary:
         system_content += f"\n\n## Summary of earlier conversation:\n{summary}"
+    if memories:
+        memory_block = "\n".join(f"- {m}" for m in memories)
+        system_content += f"\n\n## What you know about this user:\n{memory_block}"
 
     messages = [{"role": "system", "content": system_content}]
     messages.extend(history)
@@ -410,8 +413,16 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         memory_tokens = get_memory_token_count(chat_id)
         print(f"[Chat {chat_id}] Memory tokens after summarization: {memory_tokens:,}")
 
-    # Build messages and generate first-pass response (no memory injected)
-    messages = build_messages(chat_id, user_text)
+    # Retrieve relevant memories and inject upfront into the system prompt
+    memories = retrieve_memories(user_text, n_results=3)
+    if memories:
+        print(f"[Chat {chat_id}] Injecting {len(memories)} memories into prompt:")
+        for i, m in enumerate(memories, 1):
+            print(f"[Chat {chat_id}]   [{i}] {m}")
+    else:
+        print(f"[Chat {chat_id}] No memories retrieved.")
+
+    messages = build_messages(chat_id, user_text, memories=memories)
 
     total_prompt_tokens = count_tokens(tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
